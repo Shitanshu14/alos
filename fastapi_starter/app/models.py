@@ -97,6 +97,7 @@ class Chapter(Base):
 
     class_name = Column(String, nullable=False)      # e.g. "Class 6"
     subject = Column(String, nullable=False)         # e.g. "Science"
+    video_language = Column(String(16), nullable=False, server_default="auto")
     chapter_name = Column(String, nullable=False)    # e.g. "Photosynthesis"
 
     original_filename = Column(String, nullable=False)

@@ -19,6 +19,7 @@ import uuid
 import zipfile
 import datetime
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, UploadFile, File, Form, status
 from sqlalchemy.orm import Session, joinedload
@@ -33,6 +34,10 @@ from ..services.matching_service import find_best_matches, evaluate_matches, get
 from ..services.customization_service import customize_for_chapter
 from ..services.content_generation_service import decide_content_types, generate_content, validate_generated_content
 from ..services.video_rendering_service import render_video, narration_available, delete_rendered, VideoRenderingError
+from ..services.video_translation_service import VideoTranslationError, translate_video_script
+from ..services.sound_animation import sound_lesson_script
+from ..services.pulley_animation import pulley_lesson_script
+from ..services.lesson_outline import english_lesson_script
 from ..services.notification_service import notify
 from ..services.access_control_service import can_access_chapter
 from ..rate_limiter import limiter, user_or_ip_key
@@ -64,7 +69,7 @@ def _ensure_upload_dir() -> Path:
     return upload_dir
 
 
-def _render_video_into(db: Session, chapter: models.Chapter, generated: dict, gen_reason: str, plan: dict) -> str:
+def _render_video_into(db: Session, chapter: models.Chapter, generated: dict, gen_reason: str, plan: dict, *, source_text: str) -> str:
     """Renders the generated video script into a real .mp4 and updates
     `generated` in place. Returns the (possibly extended) quality note.
 
@@ -73,9 +78,13 @@ def _render_video_into(db: Session, chapter: models.Chapter, generated: dict, ge
     writer on SQLite ("database is locked" 500s once a render outlasted the 15 s
     lock timeout) and tied up a Postgres connection."""
     chapter_name = chapter.chapter_name
+    source_pdf = str(chapter.file_path)
     db.rollback()  # nothing pending here - this just releases the read transaction/connection
     try:
-        relative_path = render_video(chapter_name, generated["body"], settings.GENERATED_MEDIA_DIR)
+        relative_path = render_video(
+            chapter_name, generated["body"], settings.GENERATED_MEDIA_DIR,
+            source_pdf=source_pdf, source_text=source_text,
+        )
     except VideoRenderingError as exc:
         logger.warning("Video rendering failed for chapter %s, falling back to script only: %s", chapter.id, exc)
         return gen_reason + f" | Video rendering unavailable, kept as script only ({exc})."
@@ -95,11 +104,11 @@ def _render_video_into(db: Session, chapter: models.Chapter, generated: dict, ge
     )
     return gen_reason + (
         " | Rendered as a real video (narrated slideshow)." if narrated
-        else " | Rendered as a real video, but SILENT - install espeak-ng for narration."
+        else " | Rendered as a real video, but SILENT - configure Piper or install espeak-ng for narration."
     )
 
 
-def _plan_matching(db: Session, chapter: models.Chapter, key_concepts: list, analysis: dict, plan: dict = None) -> dict:
+def _plan_matching(db: Session, chapter: models.Chapter, key_concepts: list, analysis: dict, plan: dict = None, *, source_text: str = "", regenerate_video: bool = False) -> dict:
     """Week 6+7, step 1 of 2 - decide what every content type will be, doing
     all the SLOW work (video rendering) without writing to the database:
       1. Find the best library match for each content type (Week 6).
@@ -113,13 +122,15 @@ def _plan_matching(db: Session, chapter: models.Chapter, key_concepts: list, ana
     plan = plan if plan is not None else {"types": {}, "rendered": []}
 
     evaluated = evaluate_matches(find_best_matches(db, chapter, key_concepts))
+    teaching_script = (sound_lesson_script(source_text, chapter.video_language)
+                       or pulley_lesson_script(source_text, chapter.video_language))
     priority_order = decide_content_types(chapter, analysis.get("suggested_content_types", []))
     logger.info("Chapter %s content type priority: %s", chapter.id, priority_order)
 
     for content_type in CONTENT_TYPES:
         result = evaluated[content_type]
 
-        if result["is_valid"]:
+        if result["is_valid"] and not (content_type == "video" and (teaching_script or regenerate_video)):
             custom = customize_for_chapter(result["item"], chapter, result["matched_concepts"])
             plan["types"][content_type] = {
                 "kind": "matched", "item_id": result["item"].id, "score": result["score"],
@@ -139,7 +150,16 @@ def _plan_matching(db: Session, chapter: models.Chapter, key_concepts: list, ana
             continue
 
         if content_type == "video":
-            gen_reason = _render_video_into(db, chapter, generated, gen_reason, plan)
+            if teaching_script:
+                generated["body"] = teaching_script
+            elif chapter.video_language == "hinglish":
+                db.rollback()
+                generated["body"] = translate_video_script(generated["body"], source_text=source_text)
+            elif english_script := english_lesson_script(source_text):
+                generated["body"] = english_script
+            gen_reason = _render_video_into(db, chapter, generated, gen_reason, plan, source_text=source_text)
+            if chapter.video_language == "hinglish" and not generated["media_url"]:
+                raise VideoTranslationError("Hinglish script is ready, but MP4 rendering failed. " + gen_reason)
 
         plan["types"][content_type] = {"kind": "generated", "generated": generated, "reason": gen_reason}
 
@@ -234,7 +254,7 @@ def _discard_rendered(plan) -> None:
         delete_rendered(rel, settings.GENERATED_MEDIA_DIR)
 
 
-def _process_chapter(chapter_id: int) -> None:
+def _process_chapter(chapter_id: int, regenerate_video: bool = False) -> None:
     """Week 4 pipeline, run as a background task right after upload:
     extract text -> ask the AI to understand it -> save a ChapterBrief.
     Uses its own DB session since it runs outside the request lifecycle."""
@@ -271,7 +291,8 @@ def _process_chapter(chapter_id: int) -> None:
         # --- Week 6+7 (slow part): match against the library, generate what's
         # missing and render the video - BEFORE any database write, so no
         # transaction is held open while ffmpeg runs (see _render_video_into) ---
-        _plan_matching(db, chapter, analysis["key_concepts"], analysis, plan)
+        _plan_matching(db, chapter, analysis["key_concepts"], analysis, plan,
+                       source_text=chapter_text, regenerate_video=regenerate_video)
         db.rollback()  # release the read transaction before the write phase
 
         # Replace any previous brief (e.g. if this chapter is reprocessed)
@@ -309,7 +330,7 @@ def _process_chapter(chapter_id: int) -> None:
         db.commit()
         logger.info("Chapter %s processed successfully", chapter_id)
 
-    except Exception:
+    except Exception as exc:
         db.rollback()
         _discard_rendered(plan)   # don't leave an unreferenced .mp4 on disk
         logger.exception("Unexpected error while processing chapter %s", chapter_id)
@@ -317,7 +338,7 @@ def _process_chapter(chapter_id: int) -> None:
             chapter = db.query(models.Chapter).filter(models.Chapter.id == chapter_id).first()
             if chapter:
                 chapter.status = "failed"
-                chapter.status_message = "Unexpected error during processing"
+                chapter.status_message = str(exc) if isinstance(exc, VideoTranslationError) else "Unexpected error during processing"
                 db.commit()
         except Exception:
             db.rollback()
@@ -338,6 +359,7 @@ async def upload_chapter(
     class_name: str = Form(..., description="e.g. 'Class 6'"),
     subject: str = Form(..., description="e.g. 'Science'"),
     chapter_name: str = Form(..., description="e.g. 'Photosynthesis'"),
+    video_language: Literal["auto", "hinglish"] = Form("auto", description="Hinglish voiceover, slides and captions"),
     file: UploadFile = File(..., description="The chapter file - PDF or DOCX only"),
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -378,6 +400,7 @@ async def upload_chapter(
         .filter(
             models.Chapter.uploaded_by == current_user.id,
             models.Chapter.chapter_name == chapter_name,
+            models.Chapter.video_language == video_language,
             models.Chapter.subject == subject,
             models.Chapter.class_name == class_name,
             models.Chapter.created_at >= recent_cutoff,
@@ -450,6 +473,7 @@ async def upload_chapter(
         class_name=class_name,
         subject=subject,
         chapter_name=chapter_name,
+        video_language=video_language,
         original_filename=original_filename,
         file_path=str(file_path),
         file_type=ext,
@@ -594,6 +618,13 @@ def get_chapter_matches(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chapter not found")
     if not can_access_chapter(db, chapter, current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have access to this chapter")
+    if chapter.video_language == "hinglish" and chapter.status != "ready":
+        detail = (
+            "Chapter processing failed - see the /status endpoint for details."
+            if chapter.status == "failed"
+            else "Matches aren't ready yet - processing may still be in progress."
+        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
     matches = (
         db.query(models.ContentMatch)
@@ -679,18 +710,16 @@ def list_my_chapters(
     "/{chapter_id}/reprocess",
     response_model=schemas.ChapterOut,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Re-run the pipeline for a failed (or stuck) chapter",
+    summary="Retry chapter processing or regenerate a ready Hinglish video",
 )
 def reprocess_chapter(
     chapter_id: int,
     background_tasks: BackgroundTasks,
+    regenerate_video: bool = False,
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Before this endpoint a failed chapter was a dead end: the only option
-    was to upload the same file again. Allowed for the uploader or an admin,
-    and only when the chapter is 'failed', still just 'uploaded', or has been
-    'processing' for longer than STUCK_CHAPTER_MINUTES (e.g. the server restarted)."""
+    """Run the current pipeline again for a failed chapter or a ready Hinglish lesson."""
     chapter = db.query(models.Chapter).filter(models.Chapter.id == chapter_id).first()
     if not chapter:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chapter not found")
@@ -699,10 +728,19 @@ def reprocess_chapter(
 
     stale_cutoff = datetime.datetime.utcnow() - datetime.timedelta(minutes=settings.STUCK_CHAPTER_MINUTES)
     is_stuck = chapter.status == "processing" and chapter.updated_at <= stale_cutoff
-    if chapter.status not in ("failed", "uploaded") and not is_stuck:
+    needs_video_retry = chapter.status == "ready" and db.query(models.ContentMatch.id).join(
+        models.ContentMatch.content_item
+    ).filter(
+        models.ContentMatch.chapter_id == chapter.id,
+        models.ContentMatch.content_type == "video",
+        models.ContentMatch.match_status == "generated",
+        models.ContentItem.media_url.is_(None),
+    ).first() is not None
+    regenerate_ready = chapter.status == "ready" and (chapter.video_language == "hinglish" or regenerate_video)
+    if chapter.status not in ("failed", "uploaded") and not is_stuck and not needs_video_retry and not regenerate_ready:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Chapter is '{chapter.status}' - only failed, not-yet-started or stuck chapters can be reprocessed",
+            detail=f"Chapter is '{chapter.status}' - no failed processing or video render to retry",
         )
     if not Path(chapter.file_path).exists():
         raise HTTPException(
@@ -710,11 +748,21 @@ def reprocess_chapter(
             detail="The original file is no longer on the server (storage was reset) - please upload the chapter again",
         )
 
-    chapter.status = "uploaded"
-    chapter.status_message = "Queued for reprocessing"
+    queued = db.query(models.Chapter).filter(
+        models.Chapter.id == chapter_id,
+        models.Chapter.status == chapter.status,
+        models.Chapter.updated_at == chapter.updated_at,
+        (models.Chapter.status_message.is_distinct_from("Queued for reprocessing"))
+        | (models.Chapter.updated_at <= stale_cutoff),
+    ).update({
+        models.Chapter.status: "uploaded",
+        models.Chapter.status_message: "Queued for reprocessing",
+    }, synchronize_session=False)
+    if not queued:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Chapter processing has already been queued or started")
     db.commit()
     db.refresh(chapter)
-    background_tasks.add_task(_process_chapter, chapter.id)
+    background_tasks.add_task(_process_chapter, chapter.id, regenerate_video)
     return chapter
 
 

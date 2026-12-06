@@ -33,22 +33,41 @@ If a render fails, VideoRenderingError is raised and the caller falls back to
 script-only content instead of crashing the chapter pipeline.
 """
 import logging
+import json
+import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
 import wave
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 
 from ..config import settings
+from .butterfly_photo_animation import draw_butterfly_stage
+from .kite_animation import KITE_LABELS, draw_kite_scene, load_kite_photo
+from .sound_animation import SOUND_LABELS, draw_sound_scene
+from .pulley_animation import PULLEY_LABELS, draw_pulley_scene
+from .lesson_photos import butterfly_stage_photo, draw_photo_scene, find_scene_footage, find_scene_photo, isolate_photo_subject, topic_photo
+from .magnet_photo_animation import draw_magnets, load_magnet_photo, magnet_sprite
+from .plant_photo_animation import draw_plant_photo, load_plant_photos, plant_photo_scene
+from .photosynthesis_animation import draw_photosynthesis
+from .upload_walkthrough import draw_upload_step, upload_step
+from .visual_scene import draw_diagram, draw_photo_stages, draw_physical_scene, uses_physical_motion
+from .lesson_outline import lesson_sections
+from .lesson_scene import LessonScene
+from .motion_graph import draw_motion_graph
+from .water_cycle_animation import draw_water_cycle, water_phases, write_water_frames
 
 logger = logging.getLogger("app.services.video_rendering_service")
 
 SLIDE_SIZE = (1280, 720)
 FPS = 15                       # slides are static; low fps keeps files tiny
-MAX_SCENES = 8                 # keeps videos short enough for a student's attention span
+NARRATION_PLAYBACK_SPEED = 1.10
 NARRATION_WORDS_PER_MINUTE = 150   # a little slower than espeak's default: for learners
 
 BG_COLOR = (15, 23, 42)           # slate-900
@@ -77,6 +96,7 @@ FONT_PATH_CANDIDATES = [
 # DejaVu Sans has no Devanagari glyphs - Hindi rendered as empty "tofu" boxes.
 # Noto Sans Devanagari is used automatically for Devanagari text runs.
 DEVANAGARI_FONT_CANDIDATES = [
+    str(Path(os.getenv("LOCALAPPDATA") or "/nonexistent") / "ALOS" / "fonts" / "NotoSansDevanagari.ttf"),
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "/System/Library/Fonts/Supplemental/DevanagariMT.ttc",    # macOS
@@ -119,9 +139,9 @@ def _parse_scene_details(script_body: str) -> list:
             l.strip() for l in script_body.splitlines()
             if l.strip() and not l.strip().startswith("[") and "SCRIPT" not in l.upper()
         ]
-        scenes = [{"label": "", "text": t} for t in (lines[:5] if lines else [script_body[:200]])]
+        scenes = [{"label": "", "text": t} for t in (lines if lines else [script_body[:200]])]
 
-    return scenes[:MAX_SCENES]
+    return scenes
 
 
 def _parse_scenes(script_body: str) -> list:
@@ -311,9 +331,22 @@ def _make_slide_image(scene_number: int, chapter_name: str, scene_text: str, out
 # --------------------------------------------------------------------------- #
 # Narration
 # --------------------------------------------------------------------------- #
+def _piper_model(language: str) -> Path | None:
+    voice = {"hi": "hi_IN-rohan-medium", "en": "en_US-lessac-medium"}[language]
+    default_dir = Path(__file__).resolve().parents[2] / "piper_voices" / voice
+    model = Path(os.getenv(f"PIPER_MODEL_{language.upper()}") or default_dir / f"{voice}.onnx")
+    if find_spec("piper") and model.is_file() and Path(f"{model}.json").is_file():
+        return model
+    return None
+
+
+def _espeak_binary() -> str | None:
+    return shutil.which("espeak-ng") or shutil.which("espeak")
+
+
 def narration_available() -> bool:
-    """True if a text-to-speech engine (espeak-ng) is installed on this host."""
-    return bool(shutil.which("espeak-ng") or shutil.which("espeak"))
+    """Report whether the host has a usable configuration for both languages."""
+    return bool(_espeak_binary() or (_piper_model("en") and _piper_model("hi")))
 
 
 def _silent_duration(text: str) -> float:
@@ -322,15 +355,50 @@ def _silent_duration(text: str) -> float:
 
 
 def _narrate(text: str, out_path: str) -> None:
-    """Text-to-speech via the espeak-ng CLI -> a .wav file. (The CLI, not
-    pyttsx3: pyttsx3's espeak driver needs the legacy libespeak.so.1 which the
-    'espeak-ng' apt package does not ship.) Text goes in via stdin so odd
-    characters / leading dashes / long lines can't be read as options."""
-    binary = shutil.which("espeak-ng") or shutil.which("espeak")
-    if not binary:
-        raise VideoRenderingError("espeak-ng is not installed (apt-get install espeak-ng) - cannot narrate the video")
-
+    """Prefer Windows Hindi voices for Hindi scenes, with Piper and eSpeak fallbacks."""
     voice = "hi" if _contains_devanagari(text) else "en"
+    if voice == "hi" and os.name == "nt" and (powershell := shutil.which("powershell.exe")):
+        voice_script = Path(__file__).with_name("windows_hindi_voice.ps1")
+        try:
+            subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-File", str(voice_script),
+                 str(Path(out_path).resolve())],
+                input=text.encode("utf-8"),
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            if _wav_duration(out_path) > 0:
+                return
+        except (OSError, EOFError, wave.Error, subprocess.SubprocessError):
+            logger.info("Windows Hindi voice unavailable for scene, trying Piper")
+        Path(out_path).unlink(missing_ok=True)
+
+    model = _piper_model(voice)
+    if model:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "piper", "--model", str(model), "--output-file", out_path],
+                input=text.encode("utf-8"),
+                check=True,
+                capture_output=True,
+                timeout=60,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            if _wav_duration(out_path) <= 0:
+                raise VideoRenderingError("Piper produced no audio")
+            return
+        except (OSError, EOFError, wave.Error, subprocess.SubprocessError, VideoRenderingError) as exc:
+            Path(out_path).unlink(missing_ok=True)
+            detail = getattr(exc, "stderr", None)
+            logger.warning("Piper failed for %s: %s", voice, detail.decode("utf-8", errors="replace")[-500:] if detail else exc)
+            if not _espeak_binary():
+                raise VideoRenderingError(f"Piper could not narrate the {voice} scene") from exc
+
+    binary = _espeak_binary()
+    if not binary:
+        raise VideoRenderingError(f"No narration engine configured for {voice}")
+
     cmd = [binary, "-v", voice, "-s", str(NARRATION_WORDS_PER_MINUTE), "--stdin", "-w", out_path]
     try:
         subprocess.run(cmd, input=text.encode("utf-8"), check=True,
@@ -386,16 +454,42 @@ def _run_ffmpeg(args: list, timeout: int = 180) -> None:
         raise VideoRenderingError(f"ffmpeg failed: {detail or exc}") from exc
 
 
-def _encode_segment(slide_path: str, audio_path, duration: float, out_path: str) -> None:
+def _prepare_scene_footage(query, folder):
+    from PIL import Image
+
+    folder.mkdir()
+    clip = folder / "source"
+    asset = find_scene_footage(query, clip)
+    if not asset:
+        return None, []
+    try:
+        _run_ffmpeg(["-i", str(clip), "-t", "8", "-an", "-vf",
+                     f"fps={FPS},scale=640:314:force_original_aspect_ratio=decrease",
+                     str(folder / "%05d.jpg")], timeout=30)
+        frames = []
+        for path in sorted(folder.glob("*.jpg")):
+            with Image.open(path) as frame:
+                frames.append(frame.convert("RGB"))
+        if len(frames) >= FPS:
+            return asset, frames
+    except (OSError, VideoRenderingError):
+        logger.info("Commons clip decoding failed; using a diagram")
+    return None, []
+
+
+def _encode_segment(slide_path: str, audio_path, duration: float, out_path: str, *, animated: bool = False) -> None:
     """One scene -> one mp4 segment (still image for `duration` seconds + optional audio)."""
-    args = ["-loop", "1", "-framerate", str(FPS), "-i", slide_path]
+    args = [] if animated else ["-loop", "1"]
+    args += ["-framerate", str(FPS), "-i", slide_path]
     if audio_path:
         args += ["-i", audio_path]
     args += ["-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
              "-pix_fmt", "yuv420p", "-r", str(FPS), "-g", str(FPS * 2)]
+    if animated:
+        args += ["-vf", f"scale={SLIDE_SIZE[0]}:{SLIDE_SIZE[1]}"]
     if audio_path:
         # apad + -t: keep the slide up a moment after the voice ends
-        args += ["-af", "apad", "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "1"]
+        args += ["-af", f"atempo={NARRATION_PLAYBACK_SPEED},volume=-2dB,alimiter=limit=0.8:level=0:latency=1,apad", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "1"]
     else:
         args += ["-an"]
     _run_ffmpeg(args + [out_path])
@@ -420,7 +514,7 @@ def _write_vtt(path: Path, cues: list) -> None:
 def artifact_paths(relative_mp4: str) -> list:
     """All files a render produced for a given 'videos/<id>.mp4' path."""
     base = relative_mp4[: -len(".mp4")] if relative_mp4.endswith(".mp4") else relative_mp4
-    return [relative_mp4, base + ".vtt", base + ".jpg"]
+    return [relative_mp4, base + ".vtt", base + ".jpg", base + ".credits.json"]
 
 
 def delete_rendered(relative_mp4: str, output_dir: str) -> None:
@@ -439,7 +533,7 @@ def delete_rendered(relative_mp4: str, output_dir: str) -> None:
 # --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
-def render_video(chapter_name: str, script_body: str, output_dir: str) -> str:
+def render_video(chapter_name: str, script_body: str, output_dir: str, *, source_pdf: str | None = None, source_text: str = "") -> str:
     """Renders the script into a real .mp4 (+ .vtt captions + .jpg poster) under
     output_dir/videos/. Returns the mp4's relative path ('videos/<id>.mp4') for
     building a servable media_url. Raises VideoRenderingError on failure -
@@ -451,12 +545,38 @@ def render_video(chapter_name: str, script_body: str, output_dir: str) -> str:
     if not _render_slots.acquire(timeout=getattr(settings, "RENDER_QUEUE_TIMEOUT_SECONDS", 900)):
         raise VideoRenderingError("Too many videos are rendering right now - try again shortly")
     try:
-        return _render_locked(chapter_name, scenes, output_dir)
+        plant_photos = load_plant_photos() if any(s["label"] == "Making glucose" for s in scenes) else {}
+        magnet_photo = load_magnet_photo() if any(s["label"] == "Same poles repel" for s in scenes) else None
+        kite = tuple(scene["label"] for scene in scenes[:4]) == KITE_LABELS
+        kite_photo = load_kite_photo() if kite else None
+        teaching_labels = tuple(scene["label"] for scene in scenes[:3])
+        scripted_motion = teaching_labels in (SOUND_LABELS, PULLEY_LABELS)
+        photo = None if plant_photos or magnet_photo or kite or scripted_motion else topic_photo(chapter_name, script_body, source_pdf)
+        sections, _ = lesson_sections(source_text)
+        source_by_heading = dict(sections)
+        return _render_locked(chapter_name, scenes, output_dir, photo, plant_photos=plant_photos, magnet_photo=magnet_photo, kite=kite, kite_photo=kite_photo, source_pdf=source_pdf, source_by_heading=source_by_heading)
     finally:
         _render_slots.release()
 
 
-def _render_locked(chapter_name: str, scenes: list, output_dir: str) -> str:
+def _render_locked(chapter_name: str, scenes: list, output_dir: str, photo=None, *, plant_photos=None, magnet_photo=None, kite=False, kite_photo=None, source_pdf=None, source_by_heading=None) -> str:
+    source_by_heading = source_by_heading or {}
+    timed_scenes = []
+    teaching_labels = tuple(scene["label"] for scene in scenes[:3])
+    teaching_draw = {SOUND_LABELS: draw_sound_scene, PULLEY_LABELS: draw_pulley_scene}.get(teaching_labels)
+    for scene in scenes:
+        sentences = re.split(r"(?<=[.!?।])\s+", scene["text"])
+        steps = {upload_step(sentence) for sentence in sentences} - {None}
+        if len(sentences) > 1 and (len(water_phases(scene["text"])) > 1 or len(steps) > 1):
+            timed_scenes.extend({"label": scene["label"], "text": sentence} for sentence in sentences)
+        else:
+            timed_scenes.append(scene)
+    scenes = timed_scenes
+    photosynthesis = any(scene["label"] == "Making glucose" for scene in scenes)
+    butterfly = all(label in {scene["label"] for scene in scenes} for label in (
+        "Butterfly egg", "Caterpillar", "Chrysalis", "Adult butterfly"
+    ))
+
     videos_dir = Path(output_dir) / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
     work_id = uuid.uuid4().hex[:12]
@@ -465,52 +585,290 @@ def _render_locked(chapter_name: str, scenes: list, output_dir: str) -> str:
     mp4_path = videos_dir / f"{work_id}.mp4"
     vtt_path = videos_dir / f"{work_id}.vtt"
     jpg_path = videos_dir / f"{work_id}.jpg"
+    credits_path = videos_dir / f"{work_id}.credits.json"
+    scene_photos = {}
+    graph_assets = {}
+    used_photos = []
+    magnet = magnet_sprite(magnet_photo) if magnet_photo else None
 
-    # Narration is optional: without espeak-ng (e.g. a Mac/Windows dev machine)
-    # we still render the video - a silent slideshow. If espeak-ng IS installed
-    # but errors, that is a real problem and is raised.
     narrate = narration_available()
     if not narrate:
-        logger.warning("espeak-ng not found - rendering a SILENT video (install espeak-ng for narration)")
+        logger.warning("Narration unavailable. Configure both Piper voices or install espeak-ng.")
 
     try:
         segments, cues, clock = [], [], 0.0
         total = len(scenes)
         for i, scene in enumerate(scenes, start=1):
             text = scene["text"]
-            slide_path = str(work_dir / f"slide_{i}.png")
-            _make_slide_image(i, chapter_name, text, slide_path, total=total, label=scene["label"])
-            if i == 1:
-                from PIL import Image
-                Image.open(slide_path).convert("RGB").save(jpg_path, quality=85)
+            label = scene["label"]
+            if label in ("Evaporation", "Condensation", "Precipitation"):
+                phases = [label]
+            else:
+                phases = water_phases(text) or water_phases(label)
+            step = upload_step(text)
+            plant_scene = photosynthesis and label in (
+                "Photosynthesis", "Sunlight", "Water", "Air", "Chlorophyll", "Making glucose", "Quick recap"
+            )
+            stage_photo = butterfly_stage_photo(label) if butterfly else None
+            quick_check = label == "Quick check"
+            kite_scene = kite and label in KITE_LABELS
+            teaching_scene = teaching_draw is not None and label in teaching_labels
+            plan = None
+            lesson_scene = None
+            if not (teaching_scene or kite_scene or quick_check or phases or step or plant_scene or magnet is not None or stage_photo):
+                lesson_scene = LessonScene.plan(label, text, source_by_heading.get(label, ""))
+                plan = lesson_scene.visual
+            animated = not quick_check and bool(teaching_scene or kite_scene or stage_photo or magnet is not None or plant_scene or step or phases or (plan and plan["layout"] != "static"))
+
+            scene_photo = stage_photo or photo
+            cutout = None
+            footage = None
+            footage_frames = []
+            graph_photos = {}
+            stage_assets = {}
+            if plan:
+                query = plan.get("photo_query", "")
+                physical_motion = uses_physical_motion(plan)
+                photo_key = (query, physical_motion)
+                if query and (physical_motion or plan["layout"] == "static") and photo_key not in scene_photos:
+                    scene_photos[photo_key] = find_scene_photo(query, source_pdf=source_pdf, isolated=physical_motion)
+                scene_photo = None
+                if physical_motion:
+                    scene_photo = scene_photos.get(photo_key)
+                    plan["title"] = label if not re.fullmatch(r"Step \d+", label) else plan["labels"][0]
+                    cutout = isolate_photo_subject(scene_photo) if scene_photo else None
+                    if cutout is None:
+                        scene_photo = None
+                elif plan["layout"] == "static":
+                    scene_photo = scene_photos.get(photo_key)
+                elif plan["layout"] == "motion_graph":
+                    # A PDF page can name several objects beside one photo. Avoid
+                    # assigning that same photo to multiple graph nodes.
+                    embedded_source = source_pdf if sum(bool(node.photo_query) for node in plan["objects"]) == 1 else None
+                    for object_index, node in enumerate(plan["objects"]):
+                        if not node.photo_query:
+                            continue
+                        key = (node.photo_query, node.shape, embedded_source)
+                        if key not in graph_assets:
+                            asset = find_scene_photo(node.photo_query, source_pdf=embedded_source, isolated=True)
+                            foreground = isolate_photo_subject(asset) if asset else None
+                            if foreground:
+                                foreground.thumbnail((108, 65) if node.shape == "bar" else (61, 61))
+                            graph_assets[key] = (asset, foreground)
+                        asset, foreground = graph_assets[key]
+                        if foreground:
+                            graph_photos[object_index] = (foreground, asset.credit)
+                            if all(asset is not previous for previous in used_photos):
+                                used_photos.append(asset)
+                if (plan["layout"] != "static" and plan["layout"] != "motion_graph"
+                        and cutout is None and plan.get("footage_query")):
+                    footage, footage_frames = _prepare_scene_footage(plan["footage_query"], work_dir / f"clip_{i}")
+                    if footage:
+                        scene_photo = footage
+                if not footage and plan["layout"] in ("sequence", "cycle"):
+                    seen_sources = set()
+                    for stage_index, stage_query in enumerate(plan.get("stage_queries", [])):
+                        if not stage_query:
+                            continue
+                        key = (stage_query, False, "stage")
+                        if key not in scene_photos:
+                            scene_photos[key] = find_scene_photo(stage_query, strict_title=True)
+                        asset = scene_photos[key]
+                        if asset and asset.source not in seen_sources:
+                            seen_sources.add(asset.source)
+                            stage_assets[stage_index] = asset
+                            if all(asset is not previous for previous in used_photos):
+                                used_photos.append(asset)
 
             audio_path = None
+            action_start = None
             if narrate:
                 audio_path = str(work_dir / f"narration_{i}.wav")
-                _narrate(text, audio_path)
-                duration = _wav_duration(audio_path) + 0.7   # small pad so the voice isn't cut off
+                action_parts = lesson_scene.action_parts() if lesson_scene else None
+                if action_parts:
+                    lead_path = str(work_dir / f"narration_{i}_lead.wav")
+                    action_path = str(work_dir / f"narration_{i}_action.wav")
+                    _narrate(action_parts[0], lead_path)
+                    _narrate(action_parts[1], action_path)
+                    _run_ffmpeg(["-i", lead_path, "-i", action_path, "-filter_complex",
+                                 "[0:a][1:a]concat=n=2:v=0:a=1", audio_path])
+                    action_start = _wav_duration(lead_path) / NARRATION_PLAYBACK_SPEED
+                else:
+                    _narrate(text, audio_path)
+                duration = _wav_duration(audio_path) / NARRATION_PLAYBACK_SPEED + 0.7   # small pad so the voice isn't cut off
+                if action_start is not None:
+                    action_start /= duration
             else:
                 duration = _silent_duration(text)
 
-            seg_path = str(work_dir / f"seg_{i}.mp4")
-            _encode_segment(slide_path, audio_path, duration, seg_path)
-            segments.append(seg_path)
+            if quick_check:
+                duration += 2.5
+                slide_path = str(work_dir / f"slide_{i}.png")
+                _make_slide_image(i, chapter_name, text, slide_path, total=total, label=label)
+
+            elif step:
+                duration = max(duration + 1.5, 7.0 if step == "select" else 5.0)
+                folder = work_dir / f"frames_{i}"
+                folder.mkdir()
+                count = math.ceil(duration * FPS)
+                for frame in range(count):
+                    draw_upload_step(step, frame / max(1, count - 1)).save(
+                        folder / f"{frame:06d}.png", compress_level=1
+                    )
+                slide_path = str(folder / "%06d.png")
+                if i == 1:
+                    draw_upload_step(step, 0).resize(SLIDE_SIZE).save(jpg_path, quality=85)
+            elif kite_scene or teaching_scene:
+                def teaching_frame(progress):
+                    if teaching_scene:
+                        return teaching_draw(label, progress)
+                    return draw_kite_scene(kite_photo, label, progress)
+
+                folder = work_dir / f"frames_{i}"
+                folder.mkdir()
+                count = max(1, math.ceil(duration * FPS))
+                for frame in range(count):
+                    teaching_frame(frame / max(1, count - 1)).save(
+                        folder / f"{frame:06d}.png", compress_level=1
+                    )
+                slide_path = str(folder / "%06d.png")
+                if i == 1:
+                    teaching_frame(0).resize(SLIDE_SIZE).save(jpg_path, quality=85)
+            elif magnet is not None:
+                folder = work_dir / f"frames_{i}"
+                folder.mkdir()
+                count = math.ceil(duration * FPS)
+                for frame in range(count):
+                    draw_magnets(magnet_photo, magnet, label, frame / max(1, count - 1)).save(
+                        folder / f"{frame:06d}.png", compress_level=1
+                    )
+                slide_path = str(folder / "%06d.png")
+                if i == 1:
+                    draw_magnets(magnet_photo, magnet, label, 0).resize(SLIDE_SIZE).save(jpg_path, quality=85)
+            elif plant_scene:
+                scene_photo = plant_photo_scene(label, plant_photos or {})
+                def plant_frame(progress):
+                    assets = plant_photos or {}
+                    if label == "Water":
+                        if progress >= 0.69 and assets.get("leaf"):
+                            return draw_plant_photo("Water in leaf", assets["leaf"], progress)
+                        if progress >= 0.36 and assets.get("plant"):
+                            return draw_plant_photo("Water in stem", assets["plant"], progress)
+                    if scene_photo:
+                        sun = assets.get("sun") if label in ("Sunlight", "Quick recap") else None
+                        return draw_plant_photo(label, scene_photo, progress, sun=sun)
+                    return draw_photosynthesis(label, progress)
+                folder = work_dir / f"frames_{i}"
+                folder.mkdir()
+                count = math.ceil(duration * FPS)
+                for frame in range(count):
+                    plant_frame(frame / max(1, count - 1)).save(
+                        folder / f"{frame:06d}.png", compress_level=1
+                    )
+                slide_path = str(folder / "%06d.png")
+                if i == 1:
+                    plant_frame(0).resize(SLIDE_SIZE).save(jpg_path, quality=85)
+            elif phases:
+                slide_path = write_water_frames(work_dir / f"frames_{i}", phases, duration, FPS)
+                if i == 1:
+                    draw_water_cycle(phases[0], 0).resize(SLIDE_SIZE).save(jpg_path, quality=85)
+            elif plan or scene_photo:
+                if scene_photo and all(asset is not scene_photo for asset in used_photos):
+                    used_photos.append(scene_photo)
+
+                def visual_frame(progress):
+                    if stage_photo:
+                        return draw_butterfly_stage(stage_photo, label, progress)
+                    if lesson_scene:
+                        progress = lesson_scene.visual_progress(progress, action_start)
+                    if footage:
+                        from .lesson_photos import LessonPhoto
+
+                        motion_duration = duration * (1 - (action_start or 0))
+                        frame_index = min(len(footage_frames) - 1, int(progress * motion_duration * FPS))
+                        return draw_photo_scene(LessonPhoto(footage_frames[frame_index], footage.credit), label, plan, progress)
+                    if plan and plan["layout"] == "motion_graph":
+                        return draw_motion_graph(plan["objects"], progress, graph_photos)
+                    if stage_assets:
+                        return draw_photo_stages(plan, stage_assets, progress)
+                    if uses_physical_motion(plan):
+                        return draw_physical_scene(plan, progress, cutout, scene_photo.credit if scene_photo else "")
+                    if plan and plan["layout"] != "static":
+                        return draw_diagram(plan, progress)
+                    if scene_photo:
+                        return draw_photo_scene(scene_photo, scene["label"], plan or {"layout": "static"}, progress)
+                    return draw_diagram(plan, progress)
+                if animated:
+                    folder = work_dir / f"frames_{i}"
+                    folder.mkdir()
+                    count = max(1, math.ceil(duration * FPS))
+                    for frame in range(count):
+                        visual_frame(frame / max(1, count - 1)).save(
+                            folder / f"{frame:06d}.png", compress_level=1
+                        )
+                    slide_path = str(folder / "%06d.png")
+                else:
+                    slide_path = str(work_dir / f"slide_{i}.png")
+                    visual_frame(0).resize(SLIDE_SIZE).save(slide_path)
+                if i == 1:
+                    visual_frame(0).resize(SLIDE_SIZE).save(jpg_path, quality=85)
+            else:
+                slide_path = str(work_dir / f"slide_{i}.png")
+                _make_slide_image(i, chapter_name, text, slide_path, total=total, label=scene["label"])
+                if i == 1:
+                    from PIL import Image
+                    with Image.open(slide_path) as slide:
+                        slide.convert("RGB").save(jpg_path, quality=85)
+
+            seg_path = str(work_dir / f"seg_{i}.mkv")
+            _encode_segment(slide_path, audio_path, duration, seg_path, animated=animated)
+            segments.append(Path(seg_path).name)
             cues.append((clock, clock + duration, text))
             clock += duration
+            # The segment now owns these frames and samples. Bound scratch
+            # space to one scene even when the chapter has many sections.
+            for suffix in ("", "_lead", "_action"):
+                (work_dir / f"narration_{i}{suffix}.wav").unlink(missing_ok=True)
+            slide = Path(slide_path)
+            if slide.parent == work_dir:
+                slide.unlink(missing_ok=True)
+            elif slide.parent.parent == work_dir and slide.parent.name == f"frames_{i}":
+                shutil.rmtree(slide.parent, ignore_errors=True)
+            clip_folder = work_dir / f"clip_{i}"
+            if clip_folder.is_dir():
+                shutil.rmtree(clip_folder, ignore_errors=True)
 
         list_file = work_dir / "segments.txt"
-        list_file.write_text("".join(f"file '{Path(p).as_posix()}'\n" for p in segments), encoding="utf-8")
-        _run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy",
+        list_file.write_text("".join(f"file '{p}'\n" for p in segments), encoding="utf-8")
+        _run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_file), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
                      "-movflags", "+faststart", str(mp4_path)])
         _write_vtt(vtt_path, cues)
+        credited = list((plant_photos or {}).values())
+        if magnet_photo:
+            credited.append(magnet_photo)
+        if kite_photo:
+            credited.append(kite_photo)
+        for asset in used_photos:
+            if all(existing.source != asset.source for existing in credited):
+                credited.append(asset)
+        if credited:
+            credits = [{
+                "credit": asset.credit,
+                "source": asset.source,
+                "license_url": asset.license_url,
+                "changes": "Cropped or resized, annotated and animated for the lesson."
+            } for asset in credited]
+            credits_path.write_text(json.dumps(
+                {**credits[0], "photos": credits}, ensure_ascii=False, indent=2
+            ), encoding="utf-8")
         return f"videos/{mp4_path.name}"
 
     except VideoRenderingError:
-        _cleanup_outputs(mp4_path, vtt_path, jpg_path)
+        _cleanup_outputs(mp4_path, vtt_path, jpg_path, credits_path)
         raise
     except Exception as exc:
         logger.exception("Video rendering failed for chapter '%s'", chapter_name)
-        _cleanup_outputs(mp4_path, vtt_path, jpg_path)
+        _cleanup_outputs(mp4_path, vtt_path, jpg_path, credits_path)
         raise VideoRenderingError(f"Video rendering failed: {exc}") from exc
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)   # temp slides/audio/segments

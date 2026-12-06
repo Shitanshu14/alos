@@ -18,6 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     espeak-ng \
     fonts-dejavu-core \
     fonts-noto-core \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    tesseract-ocr-hin \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \

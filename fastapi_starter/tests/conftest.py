@@ -19,6 +19,7 @@ os.environ.setdefault("DATABASE_URL", f"sqlite:///{_tmp_db_path}")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production")
 os.environ.setdefault("GENERATED_MEDIA_DIR", tempfile.mkdtemp())
 os.environ.setdefault("UPLOAD_DIR", tempfile.mkdtemp())
+os.environ.setdefault("VIDEO_HINDI_MODEL_DIR", tempfile.mkdtemp())
 # The real app rate-limits login (5/min), signup (10/hour), forgot-password
 # (5/hour), and chapter-upload (20/hour) per IP - brute-force/abuse
 # protection. The test suite legitimately exceeds all of these from a

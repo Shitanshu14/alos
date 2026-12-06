@@ -84,7 +84,7 @@ regression test in `tests/test_production_hardening.py`.
 Still open (tracked in the spreadsheet): email verification is not enforced,
 `/media` URLs are public (unguessable but not signed), `passlib` is
 unmaintained, uploads/videos need object storage on any host without a disk,
-`datetime.utcnow()` deprecation, scanned-PDF OCR.
+`datetime.utcnow()` deprecation.
 
 ---
 
@@ -325,6 +325,69 @@ rendered for an earlier chapter with the same concepts), otherwise a newly
 rendered one. (Seed *cartoons* are placeholders with fake image links too, so they are
 never matched either - a chapter's cartoon is generated as a script instead.
 Seed stories/poems are template text and can still match.)
+
+## Optional Piper voiceover
+
+Piper synthesizes scene narration locally. ALOS selects Hindi for scenes
+containing Devanagari and English for other scenes. FFmpeg uses the resulting
+audio duration to time the slides and captions. eSpeak is the fallback when
+available. Without a complete bilingual setup or eSpeak, ALOS renders a silent
+slideshow.
+
+Run from the project directory with your virtual environment activated:
+
+```sh
+python -m pip install piper-tts==1.8.0
+python -m piper.download_voices --download-dir piper_voices/en_US-lessac-medium en_US-lessac-medium
+python -m piper.download_voices --download-dir piper_voices/hi_IN-rohan-medium hi_IN-rohan-medium
+```
+
+For custom voices or a mounted model directory, set `PIPER_MODEL_EN` and
+`PIPER_MODEL_HI` to the model paths. Keep each matching `.onnx.json` next
+to its model. Verify `video.narration` on `/health`, then upload a chapter
+that needs a newly generated video. Review the
+[Piper engine and voice licensing](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/LICENSING.md)
+and each voice's model card before distributing or deploying it. Docker
+continues to include eSpeak by default.
+
+## Hinglish chapter videos
+
+Install [Ollama](https://ollama.com/download), start it locally on port 11434,
+and download the translation model:
+
+```sh
+ollama pull qwen2.5:3b
+python -m alembic upgrade head
+```
+
+Restart the API after upgrading an existing database. In
+`POST /chapters/upload`, choose `video_language=hinglish` with your PDF or
+DOCX. The pipeline rewrites lesson scenes in Hinglish before rendering slides,
+captions, and the Piper voiceover. The chapter remembers the language for
+`POST /chapters/{chapter_id}/reprocess`. Once ready, read the video item's
+`content_item.media_url` from `GET /chapters/{chapter_id}/matches`.
+The default `video_language=auto` uses the existing source-language flow.
+`VIDEO_TRANSLATION_MODEL` can select another locally installed model.
+A [llama.cpp server](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
+on the same loopback port is also supported. Start it with a Qwen2.5 3B
+Instruct GGUF model using `llama-server -m MODEL.gguf --alias qwen2.5:3b --host 127.0.0.1 --port 11434 -c 4096`.
+
+## Scanned PDF uploads
+
+The chapter job extracts native PDF text and runs local Tesseract OCR on
+image pages with little or no text. Mixed PDFs keep their original page
+order. Uploads can contain up to 40 pages requiring OCR, with a 30-second
+timeout per OCR call. Upload status shows OCR errors through the usual
+chapter status endpoint.
+
+On Windows, install [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html)
+with English and Hindi language data. Put its folder on PATH or set
+`TESSERACT_CMD` in `.env`. Run `tesseract --list-langs` to check for `eng`
+and `hin`. ALOS also checks `%LOCALAPPDATA%/ALOS/tessdata` for a user-local
+installation. Set `TESSDATA_PREFIX` to use another folder.
+On Debian/Ubuntu, install `tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin`.
+The Docker image includes these packages. Set `OCR_LANGUAGES=eng` for an
+English-only installation.
 
 ## Step 2: Create a virtual environment (recommended)
 ```

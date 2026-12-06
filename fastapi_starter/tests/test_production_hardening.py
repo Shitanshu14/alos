@@ -235,7 +235,7 @@ def test_other_writes_are_not_blocked_while_a_video_renders(client, make_user, t
 
     outcome = {}
 
-    def fake_render(chapter_name, body, out_dir):
+    def fake_render(chapter_name, body, out_dir, *, source_pdf=None, source_text=""):
         db2 = SessionLocal()
         started = time.monotonic()
         try:

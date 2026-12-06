@@ -191,6 +191,7 @@ ALLOWED_CHAPTER_FILE_TYPES = {"pdf", "docx"}
 
 
 class ChapterOut(BaseModel):
+    video_language: str = "auto"
     id: int
     class_name: str
     subject: str

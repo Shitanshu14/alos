@@ -11,6 +11,8 @@ from pathlib import Path
 from pypdf import PdfReader
 from docx import Document
 
+from .pdf_ocr import recognize_pages
+
 logger = logging.getLogger("app.services.text_extraction")
 
 
@@ -37,16 +39,37 @@ def extract_text(file_path: str, file_type: str) -> str:
 def _extract_pdf(path: Path) -> str:
     try:
         reader = PdfReader(str(path))
-        pages_text = [page.extract_text() or "" for page in reader.pages]
-        text = "\n\n".join(pages_text).strip()
+        pages_text = []
+        ocr_indices = []
+        for index, page in enumerate(reader.pages):
+            text = (page.extract_text() or "").strip()
+            pages_text.append(text)
+            if sum(char.isalpha() for char in text) < 20:
+                contents = page.get_contents()
+                if contents is not None and any(op in (b"Do", b"INLINE IMAGE") for _, op in contents.operations):
+                    ocr_indices.append(index)
     except Exception as exc:
         logger.exception("Failed to extract text from PDF: %s", path)
-        raise TextExtractionError(f"Could not read PDF: {exc}") from exc
+        raise TextExtractionError("Could not read PDF. Check that the file opens and is unlocked.") from exc
 
+    if len(ocr_indices) > 40:
+        raise TextExtractionError("PDF has more than 40 pages requiring OCR. Split it into smaller uploads.")
+
+    if ocr_indices:
+        try:
+            recognized = recognize_pages(path, ocr_indices)
+        except ValueError as exc:
+            raise TextExtractionError(str(exc)) from exc
+        except Exception as exc:
+            logger.exception("OCR failed for PDF: %s", path)
+            raise TextExtractionError("Could not complete OCR for this PDF.") from exc
+        for index, text in zip(ocr_indices, recognized, strict=True):
+            if text:
+                pages_text[index] = text
+
+    text = "\n\n".join(pages_text).strip()
     if not text:
-        raise TextExtractionError(
-            "No extractable text found in PDF (it may be a scanned/image-only file)"
-        )
+        raise TextExtractionError("No readable text found in PDF. Try a clearer scan.")
     return text
 
 

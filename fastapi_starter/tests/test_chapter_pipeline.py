@@ -43,8 +43,9 @@ def test_video_is_still_rendered_without_narration(monkeypatch, tmp_path):
         "Scene 1 (Hook): Ask a question about the topic.\n"
         "Scene 2 (Core idea): Explain the main idea step by step.\n"
     )
-    rel = v.render_video("Test", script, str(tmp_path))
-    out = tmp_path / rel
+    monkeypatch.chdir(tmp_path)
+    rel = v.render_video("Test", script, "generated_media")
+    out = tmp_path / "generated_media" / rel
     assert out.exists() and out.stat().st_size > 5_000
     assert out.read_bytes()[4:8] == b"ftyp"
     assert b"mp4a" not in out.read_bytes(), "no narration -> the file should have no audio track"
@@ -325,16 +326,22 @@ class TestMatchingAndGeneration:
         matches = client.get(f"/chapters/{cid}/matches", headers=teacher_h).json()
         assert all(m["match_status"] == "generated" for m in matches)
 
-    def test_generated_video_is_a_real_playable_file(self, client, make_user, video_docx):
+    def test_generated_video_is_a_real_playable_file(self, client, make_user, video_docx, monkeypatch):
         """Regression test: video used to silently fall back to 'script only'
         on every host (pyttsx3 needed libespeak.so.1, which the espeak-ng
         package doesn't ship) - and this test still passed, because it only
         checked the video IF one existed. Now a real, playable video MUST be
-        produced (narrated if espeak-ng is installed, silent otherwise).
+        produced (narrated if a voice engine is configured, silent otherwise).
 
         video_docx (a topic absent from the seed library, and private to
         this test) is used instead of sample_docx, so the video is
         guaranteed to be generated rather than matched."""
+        from pathlib import Path
+        from app.config import settings
+
+        media_dir = Path(settings.GENERATED_MEDIA_DIR).resolve()
+        monkeypatch.chdir(media_dir.parent)
+        monkeypatch.setattr(settings, "GENERATED_MEDIA_DIR", media_dir.name)
         teacher, teacher_h = make_user("teacher")
         cid = _upload_and_wait(
             client, teacher_h, video_docx,
@@ -355,4 +362,108 @@ class TestMatchingAndGeneration:
 
         from app.services.video_rendering_service import narration_available
         if narration_available():
-            assert b"mp4a" in r.content, "espeak-ng is installed but the video has no narration audio"
+            assert b"mp4a" in r.content, "Narration is configured but the video has no audio track"
+
+
+        # An earlier render can leave behind a ready chapter with a script only.
+        from app.database import SessionLocal
+        from app.models import ContentItem
+
+        with SessionLocal() as db:
+            item = db.get(ContentItem, video["content_item"]["id"])
+            item.media_url = None
+            db.commit()
+
+        retry = client.post(f"/chapters/{cid}/reprocess", headers=teacher_h)
+        assert retry.status_code == 202, retry.text
+        assert wait_for_chapter_ready(client, teacher_h, cid, timeout=90) == "ready"
+        matches = client.get(f"/chapters/{cid}/matches", headers=teacher_h).json()
+        video = next(m for m in matches if m["content_type"] == "video")
+        assert video["content_item"]["media_url"], video["quality_notes"]
+def test_hinglish_upload_returns_translated_video(client, make_user, sample_docx, monkeypatch):
+    import json
+    from io import BytesIO
+    from app.services import lesson_scene, video_translation_service
+
+    rewrites = {
+        "Photosynthesis is the process": "Photosynthesis में plants sunlight से food बनाते हैं।",
+        "Photosynthesis occurs": "Photosynthesis ज़्यादातर plants के leaves में होती है।",
+        "During photosynthesis": "Photosynthesis में plants हवा से carbon dioxide लेते हैं।",
+        "Water is absorbed": "Roots मिट्टी से water लेती हैं।",
+        "The glucose produced": "Plant glucose को food की तरह इस्तेमाल करता है।",
+        "Oxygen produced": "Oxygen हवा में निकलती है।",
+    }
+
+    def translate(request, timeout):
+        payload = json.loads(request.data)
+        if "valid" in payload["response_format"]["schema"]["properties"]:
+            translated = {"valid": True}
+        else:
+            source = json.JSONDecoder().raw_decode(payload["messages"][-1]["content"])[0]["source"]
+            translated = {"notice": "", "explain": next(value for key, value in rewrites.items() if source.startswith(key))}
+        return BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode())
+
+    monkeypatch.setattr(video_translation_service, "urlopen", translate)
+    monkeypatch.setattr(lesson_scene, "plan_visual", lambda *args, **kwargs: None)
+    _, headers = make_user("teacher")
+    with open(sample_docx, "rb") as chapter:
+        response = client.post(
+            "/chapters/upload",
+            headers=headers,
+            data={
+                "class_name": "Class 6", "subject": "Science",
+                "chapter_name": "Hinglish Plants", "video_language": "hinglish",
+            },
+            files={"file": ("chapter.docx", chapter)},
+        )
+    assert response.status_code == 201, response.text
+    assert response.json()["video_language"] == "hinglish"
+    chapter_id = response.json()["id"]
+    assert wait_for_chapter_ready(client, headers, chapter_id, timeout=90) == "ready"
+    matches = client.get(f"/chapters/{chapter_id}/matches", headers=headers).json()
+    video = next(match for match in matches if match["content_type"] == "video")
+    assert video["match_status"] == "generated"
+    item = video["content_item"]
+    assert "Photosynthesis \u092e\u0947\u0902 plants" in item["body"]
+    assert "Oxygen हवा में निकलती है।" in item["body"]
+    assert item["media_url"], video["quality_notes"]
+    assert client.get(item["media_url"]).content[4:8] == b"ftyp"
+
+    retry = client.post(f"/chapters/{chapter_id}/reprocess", headers=headers)
+    assert retry.status_code == 202, retry.text
+    assert wait_for_chapter_ready(client, headers, chapter_id, timeout=90) == "ready"
+    matches = client.get(f"/chapters/{chapter_id}/matches", headers=headers).json()
+    new_video = next(match["content_item"] for match in matches if match["content_type"] == "video")
+    assert new_video["media_url"] != item["media_url"]
+    assert client.get(new_video["media_url"]).content[4:8] == b"ftyp"
+
+
+def test_hinglish_upload_blocks_unverified_script(client, make_user, sample_docx, monkeypatch):
+    import json
+    from io import BytesIO
+    from app.routers import chapters_router
+    from app.services import video_translation_service
+
+    def translate(request, timeout):
+        translated = {"notice": "Plants देखो।", "explain": "Plants rotate करते हैं।"}
+        return BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode())
+
+    def render(*args, **kwargs):
+        raise AssertionError("The renderer received an unverified script")
+
+    monkeypatch.setattr(video_translation_service, "urlopen", translate)
+    monkeypatch.setattr(chapters_router, "render_video", render)
+    _, headers = make_user("teacher")
+    with open(sample_docx, "rb") as chapter:
+        upload = client.post(
+            "/chapters/upload", headers=headers,
+            data={"class_name": "Class 6", "subject": "Science",
+                  "chapter_name": "Plant food source check", "video_language": "hinglish"},
+            files={"file": ("chapter.docx", chapter)},
+        )
+    assert upload.status_code == 201, upload.text
+    chapter_id = upload.json()["id"]
+    assert wait_for_chapter_ready(client, headers, chapter_id) == "failed"
+    result = client.get(f"/chapters/{chapter_id}/status", headers=headers).json()
+    assert "Scene 1 did not pass the Hinglish source check" in result["status_message"]
+    assert client.get(f"/chapters/{chapter_id}/matches", headers=headers).status_code == 404

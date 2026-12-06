@@ -16,7 +16,7 @@ import re
 
 from sqlalchemy.orm import joinedload
 
-from ..models import ContentItem
+from ..models import Chapter, ContentItem
 
 logger = logging.getLogger("app.services.matching_service")
 
@@ -116,9 +116,27 @@ def find_best_matches(db, chapter, chapter_concepts: list) -> dict:
     if not candidates:
         candidates = db.query(ContentItem).options(joinedload(ContentItem.tags)).all()
 
+    hinglish = getattr(chapter, "video_language", "auto") == "hinglish"
+    generated_video_ids = {
+        item.generated_for_chapter_id for item in candidates
+        if item.content_type == "video" and item.generated_for_chapter_id
+    }
+    hinglish_ids = {
+        chapter_id for (chapter_id,) in db.query(Chapter.id).filter(
+            Chapter.id.in_(generated_video_ids), Chapter.video_language == "hinglish"
+        )
+    } if generated_video_ids else set()
+
     results = {}
     for content_type in CONTENT_TYPES:
         type_candidates = [c for c in candidates if c.content_type == content_type]
+        if content_type == "video":
+            type_candidates = [
+                item for item in type_candidates
+                if not hinglish
+                and item.generated_for_chapter_id not in hinglish_ids
+                and item.media_url
+            ]
         if content_type in PLACEHOLDER_UNUSABLE_TYPES:
             # Seeded video/cartoon items are placeholders: their media_url
             # points at a fake CDN (cdn.alos.app) and no such file exists.
