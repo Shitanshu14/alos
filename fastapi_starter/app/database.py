@@ -14,6 +14,12 @@ SQLALCHEMY_DATABASE_URL = settings.DATABASE_URL
 if SQLALCHEMY_DATABASE_URL.startswith("postgres://"):
     SQLALCHEMY_DATABASE_URL = SQLALCHEMY_DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
+# SQLAlchemy 2.1+ treats a plain "postgresql://" URL as psycopg v3 ("psycopg"),
+# but requirements.txt installs psycopg2-binary. Pin the driver explicitly so the
+# app never crashes with "ModuleNotFoundError: No module named 'psycopg'".
+if SQLALCHEMY_DATABASE_URL.startswith("postgresql://"):
+    SQLALCHEMY_DATABASE_URL = SQLALCHEMY_DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+
 is_sqlite = SQLALCHEMY_DATABASE_URL.startswith("sqlite")
 connect_args = {"check_same_thread": False, "timeout": 15} if is_sqlite else {}
 
